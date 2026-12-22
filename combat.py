@@ -3,1128 +3,581 @@ import time
 
 from ai import UtilityAI
 from data import (
+    CLASSES,
+    COOLDOWNS_HABILIDADES,
     INIMIGOS_BASE,
-    LIMITE_PONTOS_LACO,
-    MAPA_COOLDOWN_HABILIDADES,
     MODIFICADORES_ANDAR,
-    TALENTOS_OCULTOS,
     ajustar_laco,
     chance_erro_na_nevoa,
-    classificar_laco,
+    obter_laco,
+    sortear_modificador_andar,
 )
-from entities import Inimigo
+from entities import Inimigo, criar_inimigos_andar
+from game import (
+    RastreadorMVP,
+    aplicar_buff_proximo_andar,
+    aplicar_composicao_em_combate,
+    avancar_turno_foco,
+    configurar_chefe_marco,
+    inicializar_estado_foco,
+    processar_mecanica_chefe,
+    sortear_sala_evento,
+)
 
 
-# ==========================================
-# FUNÇÕES COMPARTILHADAS DE LAÇO, TRAUMA E DESPERTAR
-# ==========================================
-
-def registrar_ganho_laco(h1, h2, delta, prefixo="    ", log_fn=print):
-    if delta > 0 and (h1.possui_talento("lideranca") or h2.possui_talento("lideranca")):
-        delta = int(round(delta * 1.30))
-    pts, nv, subiu, rotulo = ajustar_laco(h1, h2, delta)
-    if subiu and log_fn:
-        log_fn(f"{prefixo}*** LAÇO EVOLUÍDO! {h1.nome} & {h2.nome} agora são [{rotulo}] ({pts} pts)! ***")
-    return pts, nv, subiu, rotulo
-
-
-def reduzir_trauma(heroi, motivo, log_fn=print):
-    if not heroi.trauma:
-        return False
-    heroi.trauma["missoes_restantes"] -= 1
-    if heroi.trauma["missoes_restantes"] <= 0:
-        vitima = heroi.trauma["vitima"]
-        heroi.trauma = None
-        heroi.superacoes_trauma += 1
-        heroi.hp_max += 8
-        heroi.atk += 2
-        heroi.restaurar_hp()
-        if log_fn:
-            log_fn(f"  [SUPERAÇÃO] {heroi.nome} superou o luto por {vitima} ({motivo})! (+8 HP Máx | +2 ATK)")
-        return True
-    if log_fn:
-        log_fn(f"  [RECUPERAÇÃO] O trauma de {heroi.nome} diminuiu "
-               f"({heroi.trauma['missoes_restantes']} missão(ões) restante(s)).")
-    return False
-
-
-def anunciar_despertar(heroi, info_talento, contexto, log_fn=print):
-    if not log_fn:
+def registrar_ganho_laco(heroi_a, heroi_b, delta, log_fn=print):
+    if heroi_a is None or heroi_b is None or heroi_a.id == heroi_b.id:
         return
-    log_fn("")
-    log_fn("  ************************************************************")
-    log_fn(f"  *** [DESPERTAR DE TALENTO OCULTO!] {contexto} ***")
-    log_fn(f"  *** {heroi.nome} ({'★' * heroi.estrelas} {heroi.classe}) despertou: [{info_talento['nome']}] ***")
-    log_fn(f"  *** Efeito: {info_talento['desc']} ***")
-    log_fn("  *** Bônus base: +10 HP Máx | +3 ATK | +2 DEF ***")
-    log_fn("  ************************************************************")
-    log_fn("")
+    novo = ajustar_laco(heroi_a, heroi_b, delta)
+    sinal = "+" if delta >= 0 else ""
+    log_fn(f"   💞 Laço {heroi_a.nome} ↔ {heroi_b.nome}: {sinal}{delta} (total: {novo})")
 
 
-# ==========================================
-# ESTADO DE UMA EXPEDIÇÃO (USADO NO TERMINAL E NA WEB)
-# ==========================================
+def reduzir_trauma(heroi, qtd, log_fn=print):
+    if heroi.trauma <= 0:
+        return
+    antes = heroi.trauma
+    heroi.trauma = max(0, heroi.trauma - int(qtd))
+    if antes != heroi.trauma:
+        log_fn(f"   🕊️ {heroi.nome} reduziu trauma ({antes} → {heroi.trauma}).")
 
-ORDEM_ROTULOS = {
-    "1": "Manter Formação",
-    "2": "Pressão Total",
-    "3": "Defesa Fechada",
-    "4": "Recuo Tático",
-}
+
+def anunciar_despertar(heroi, rng=None, log_fn=print):
+    ok, msg = heroi.aplicar_despertar(rng=rng)
+    if ok:
+        log_fn(msg)
+    return ok
 
 
 class SessaoCombate:
-    def __init__(self, andar, esquadrao, mod_chave, mod_info, inimigos, eh_chefe, eh_chefe_duplo, contexto_andar):
-        self.andar = andar
-        self.esquadrao = esquadrao
-        self.mod_chave = mod_chave
-        self.mod_info = mod_info
-        self.inimigos = inimigos
-        self.eh_chefe = eh_chefe
-        self.eh_chefe_duplo = eh_chefe_duplo
-        self.contexto_andar = contexto_andar
+    def __init__(self, andar, modificador_id, esquadrao, inimigos, diretriz="equilibrado"):
+        self.andar = int(andar)
+        self.modificador_id = modificador_id
+        self.modificador = MODIFICADORES_ANDAR.get(modificador_id, MODIFICADORES_ANDAR["padrao"])
+        self.esquadrao = list(esquadrao)
+        self.inimigos = list(inimigos)
+        self.diretriz = diretriz
+        self.turno = 0
 
-        self.saque_materiais = {}
-        self.saque_equipamentos = []
-        self.itens_de_caidos = []
-        self.traumas_novos = set()
+        # Defesa do Selo Rúnico
+        self.selo_max = 120 + (self.andar - 1) * 18
+        self.selo_runico = self.selo_max if modificador_id == "defesa" else 0
+        self.reforcos_spawnados = False
 
-        self.turno = 1
-        self.aliado_morreu_na_missao = False
-        self.defesa_vencida = False
-        self.selo_destruido = False
-        self.finalizado = False
-        self.resultado = None  # vitoria, vitoria_defesa, vitoria_defesa_total, selo_destruido, derrota, recuo
+        self.saques_ouro = 0
+        self.saques_gemas = 0
+        self.saques_materiais = {}
+        self.itens_caidos = []
+        self.traumas_novos = []
+        self.despertados_sessao = []
+        self.mortes_na_missao = 0
+        self.mortos_ids = set()
+        self.mortos_nomes = []
 
-        # Logs estruturados em blocos: [{"titulo": str, "linhas": [str, ...]}]
+        self.resultado = None  # None | "vitoria" | "derrota" | "recuo"
+        self.encerrada = False
         self.blocos_log = []
 
-    def iniciar_bloco(self, titulo):
-        self.blocos_log.append({"titulo": titulo, "linhas": []})
+        # Recursos táticos & MVP
+        self.foco_modo = None
+        self.foco_turnos_restantes = 0
+        self.foco_cooldown = 0
+        self.mvp = RastreadorMVP(self.esquadrao)
+        self.comp_bonus = {"sinergias": [], "atk_mult": 1.0, "def_mult": 1.0, "escudo_inicial": 0, "bonus_ouro_mult": 1.0}
+        self.buff_msgs = []
+        self.chefe_marco_nome = None
 
-    def registrar_log(self, msg=""):
-        if not self.blocos_log:
-            self.iniciar_bloco("Log da Expedição")
-        self.blocos_log[-1]["linhas"].append(str(msg))
+    def adicionar_bloco(self, titulo, linhas):
+        self.blocos_log.append({"titulo": titulo, "linhas": list(linhas)})
 
-
-# ==========================================
-# MOTOR DE COMBATE DA TORRE
-# ==========================================
 
 class MotorCombate:
-    def __init__(self, jogo, log_fn=print, delay=0.45):
+    def __init__(self, jogo, log_fn=print, delay=0.0, mostrar_scores_ai=False, rng=None):
         self.jogo = jogo
-        self._log_fn = log_fn
-        self.delay = delay
-        self._sessao_log = None
+        self.log_fn = log_fn
+        self.delay = float(delay)
+        self.mostrar_scores_ai = bool(mostrar_scores_ai)
+        self.rng = rng or random
 
-    def _log(self, msg=""):
-        if self._sessao_log is not None:
-            self._sessao_log.registrar_log(msg)
-        if self._log_fn is not None:
-            self._log_fn(msg)
+    def _pausar(self):
+        if self.delay > 0:
+            time.sleep(self.delay)
 
-    def _pausa(self, segundos=None):
-        if self.delay <= 0:
+    def _emitir(self, buffer, msg):
+        buffer.append(msg)
+        if self.log_fn:
+            self.log_fn(msg)
+
+    def _aplicar_dano_em_heroi(self, sessao, heroi, dano_bruto, ignora_escudo=False, buffer=None):
+        log = buffer if buffer is not None else []
+        def_ef = heroi.defesa_combate
+        dano = max(1, int(round(dano_bruto - def_ef * 0.45))) if not ignora_escudo else max(1, int(dano_bruto))
+
+        absorvido = 0
+        restante = dano
+        if not ignora_escudo and heroi.escudo > 0:
+            if heroi.escudo >= dano:
+                absorvido = dano
+                heroi.escudo -= dano
+                restante = 0
+            else:
+                absorvido = heroi.escudo
+                restante = dano - absorvido
+                heroi.escudo = 0
+
+        if absorvido > 0:
+            sessao.mvp.registrar_mitigacao(heroi, absorvido)
+
+        heroi.hp = max(0, heroi.hp - restante)
+        if heroi.hp == 0:
+            self._registrar_morte_heroi(sessao, heroi, log)
+        elif not heroi.quase_morte_ativado and heroi.hp / max(1, heroi.hp_max_combate) <= 0.25:
+            heroi.quase_morte_ativado = True
+            if heroi.talento_oculto == "sobrevivencia":
+                heroi.escudo += 18
+                self._emitir(log, f"   🛡️ [Instinto de Sobrevivência] {heroi.nome} ergueu +18 Escudo!")
+            if not heroi.despertado and self.rng.random() < 0.35:
+                ok, txt = heroi.aplicar_despertar(rng=self.rng)
+                if ok:
+                    sessao.despertados_sessao.append(heroi.nome)
+                    self._emitir(log, f"   {txt}")
+        return restante, absorvido
+
+    def _registrar_morte_heroi(self, sessao, heroi, log):
+        if heroi.id in sessao.mortos_ids:
             return
-        duracao = self.delay if segundos is None else segundos
-        if duracao > 0:
-            time.sleep(duracao)
+        heroi.vivo = False
+        sessao.mortos_ids.add(heroi.id)
+        sessao.mortos_nomes.append(heroi.nome)
+        sessao.mortes_na_missao += 1
+        self._emitir(log, f"   ☠️ {heroi.nome} ({heroi.classe}) CAIU em combate! (Permadeath)")
 
-    # ------------------------------------------
-    # API DE SESSÃO (SEM input/print/sleep NA WEB)
-    # ------------------------------------------
+        for item in heroi.itens_totais():
+            sessao.itens_caidos.append(item)
 
-    def iniciar_sessao(self, esquadrao):
-        if not esquadrao:
-            raise ValueError("O esquadrão precisa de pelo menos 1 herói vivo.")
+        for ali in sessao.esquadrao:
+            if ali.vivo and ali.id != heroi.id:
+                laco = obter_laco(ali.lacos, ali.id, heroi.id)
+                ganho_trauma = 12 if ali.talento_oculto != "inquebravel" else 5
+                if laco >= 35:
+                    ganho_trauma += 8
+                    ali.furia_vingadora = 3
+                    self._emitir(log, f"   🔥 {ali.nome} entrou em FÚRIA VINGADORA pela queda de {heroi.nome}!")
+                ali.trauma = min(100, ali.trauma + ganho_trauma)
+                ali.choque = max(ali.choque, 1 if laco >= 20 else 0)
+                sessao.traumas_novos.append((ali.nome, ganho_trauma))
+
+    def _aplicar_dano_em_inimigo(self, sessao, heroi, inimigo, dano_bruto, ignora_def_frac=0.0, buffer=None):
+        log = buffer if buffer is not None else []
+        def_ef = inimigo.defesa * (1.0 - ignora_def_frac)
+        mult_sangue = 1.25 if sessao.modificador_id == "sangue" else 1.0
+        mult_exec = 1.25 if (heroi.talento_oculto == "executor" and inimigo.hp / max(1, inimigo.hp_max) < 0.40) else 1.0
+        mult_fren = 1.18 if (heroi.talento_oculto == "frenesi" and heroi.hp / max(1, heroi.hp_max_combate) < 0.50) else 1.0
+        mult_ving = 1.22 if heroi.furia_vingadora > 0 else 1.0
+
+        dano = max(2, int(round((dano_bruto - def_ef * 0.42) * mult_sangue * mult_exec * mult_fren * mult_ving)))
+        inimigo.hp = max(0, inimigo.hp - dano)
+        sessao.mvp.registrar_dano(heroi, dano)
+
+        if inimigo.hp == 0 and inimigo.vivo:
+            inimigo.vivo = False
+            heroi.abates += 1
+            sessao.mvp.registrar_abate(heroi)
+            self._emitir(log, f"   💥 {inimigo.nome} foi derrotado por {heroi.nome}!")
+        return dano
+
+    def iniciar_sessao(self, esquadrao, diretriz="equilibrado", modificador_id=None):
+        if modificador_id is None:
+            modificador_id = sortear_modificador_andar(
+                self.jogo.andar, ultimo_modificador=self.jogo.ultimo_modificador, rng=self.rng
+            )
+        self.jogo.ultimo_modificador = modificador_id
 
         for h in esquadrao:
-            h.preparar_para_combate(esquadrao)
+            h.preparar_combate()
 
-        mod_chave = self.jogo.modificador_andar
-        mod_info = MODIFICADORES_ANDAR[mod_chave]
-        inimigos, eh_chefe, eh_chefe_duplo, contexto_andar = self._gerar_inimigos_e_contexto(mod_chave)
+        # Buff de sala de evento (consome ao entrar)
+        buff_msgs = aplicar_buff_proximo_andar(esquadrao, self.jogo.buff_proximo_andar)
+        self.jogo.buff_proximo_andar = None
 
-        sessao = SessaoCombate(
-            andar=self.jogo.andar,
-            esquadrao=list(esquadrao),
-            mod_chave=mod_chave,
-            mod_info=mod_info,
-            inimigos=inimigos,
-            eh_chefe=eh_chefe,
-            eh_chefe_duplo=eh_chefe_duplo,
-            contexto_andar=contexto_andar,
-        )
+        # Sinergia de composição de classes
+        comp_bonus = aplicar_composicao_em_combate(esquadrao)
 
-        self._sessao_log = sessao
-        try:
-            sessao.iniciar_bloco(f"Entrada — Andar {sessao.andar} [{mod_info['nome']}]")
-            self._exibir_resumo_entrada(sessao)
+        inimigos = criar_inimigos_andar(self.jogo.andar, modificador_id, rng=self.rng)
+        chefe_marco_nome = None
+        if self.jogo.andar % 5 == 0 and inimigos:
+            chefes = [i for i in inimigos if i.chefe]
+            if chefes:
+                spec = configurar_chefe_marco(chefes[0], self.jogo.andar)
+                if spec:
+                    chefe_marco_nome = spec["nome"]
 
-            if mod_chave == "emboscada":
-                self.executar_emboscada(sessao.esquadrao, sessao.inimigos, sessao.contexto_andar)
+        sessao = SessaoCombate(self.jogo.andar, modificador_id, esquadrao, inimigos, diretriz=diretriz)
+        sessao.comp_bonus = comp_bonus
+        sessao.buff_msgs = buff_msgs
+        sessao.chefe_marco_nome = chefe_marco_nome
+        inicializar_estado_foco(sessao)
 
-            self.preparar_inicio_turno(sessao)
-        finally:
-            self._sessao_log = None
+        log = []
+        mod = sessao.modificador
+        self._emitir(log, f"{mod['icone']} Andar {sessao.andar} — {mod['nome']}: {mod['desc']}")
+        if chefe_marco_nome:
+            self._emitir(log, f"👑 CHEFE NOMEADO DETECTADO: {chefe_marco_nome}!")
+        if buff_msgs:
+            self._emitir(log, "🔮 Efeitos de evento ativos: " + " | ".join(buff_msgs))
+        if comp_bonus["sinergias"]:
+            nomes_s = ", ".join(s[0] for s in comp_bonus["sinergias"])
+            self._emitir(log, f"🧩 Sinergias de classe ativas: {nomes_s}")
 
+        # Emboscada: inimigos atacam primeiro!
+        if modificador_id == "emboscada":
+            self._emitir(log, "⚡ EMBOSCADA! Os inimigos surpreendem o esquadrão!")
+            self._executar_acoes_inimigos(sessao, log, apenas_emboscada=True)
+            self._checar_fim(sessao, log)
+
+        sessao.adicionar_bloco("Abertura do Andar", log)
         return sessao
 
-    def preparar_inicio_turno(self, sessao):
-        selo = sessao.contexto_andar["selo"]
-        turnos_objetivo = sessao.contexto_andar["turnos_objetivo"]
-
-        if (sessao.mod_chave == "defesa"
-                and sessao.turno in (3, 5)
-                and sessao.turno <= turnos_objetivo
-                and sum(1 for i in sessao.inimigos if i.vivo) < 3):
-            reforco = Inimigo(sessao.andar)
-            reforco.nome = f"[REFORÇO] {reforco.nome}"
-            sessao.inimigos.append(reforco)
-            sessao.iniciar_bloco(f"Reforços — Turno {sessao.turno}")
-            self._log(f"  [REFORÇO INIMIGO] {reforco.nome} (HP {reforco.hp}) surgiu avançando contra o {selo['nome']}!")
-
+    def preparar_inicio_turno(self, sessao, log):
+        sessao.turno += 1
         for h in sessao.esquadrao:
             if h.vivo:
-                h.resetar_estado_turno()
-                h.atualizar_sinergia_combate(sessao.esquadrao)
+                if h.cooldown_habilidade > 0:
+                    h.cooldown_habilidade -= 1
+                if h.furia_vingadora > 0:
+                    h.furia_vingadora -= 1
+                if h.choque > 0:
+                    h.choque -= 1
 
-    def executar_turno(self, sessao, ordem="1"):
-        if sessao.finalizado:
+        if sessao.modificador_id == "veneno":
+            dano_miasma = 4 + sessao.andar
+            self._emitir(log, f"☠️ Miasma Venenoso causa {dano_miasma} de dano (ignora Escudo)!")
+            for h in sessao.esquadrao:
+                if h.vivo:
+                    self._aplicar_dano_em_heroi(sessao, h, dano_miasma, ignora_escudo=True, buffer=log)
+
+        if sessao.modificador_id == "defesa" and sessao.turno == 3 and not sessao.reforcos_spawnados:
+            sessao.reforcos_spawnados = True
+            escala = 1.0 + (sessao.andar - 1) * 0.20
+            base = self.rng.choice(INIMIGOS_BASE[:4])
+            ref = Inimigo(
+                nome=f"Reforço {base['nome']}",
+                tipo=base["tipo"],
+                hp_max=int(round(base["hp"] * escala * 0.8)),
+                atk=int(round(base["atk"] * escala * 0.9)),
+                defesa=int(round(base["defesa"] * escala * 0.85)),
+            )
+            sessao.inimigos.append(ref)
+            self._emitir(log, f"🚨 Onda de reforço chegou: {ref.nome} avança contra o Selo Rúnico!")
+
+    def _executar_acao_heroi(self, sessao, heroi, log):
+        vivos_ini = [i for i in sessao.inimigos if i.vivo and i.hp > 0]
+        if not vivos_ini:
+            return
+
+        # Checagem de pânico (trauma alto ou choque)
+        chance_panico = max(0.0, (heroi.trauma - 55) * 0.008)
+        if heroi.choque > 0:
+            chance_panico += 0.15
+        if heroi.talento_oculto == "aco":
+            chance_panico *= 0.4
+        if heroi.talento_oculto == "inquebravel":
+            chance_panico *= 0.35
+
+        if self.rng.random() < chance_panico:
+            heroi.em_panico = True
+            heroi.escudo += 8
+            sessao.mvp.registrar_mitigacao(heroi, 0)
+            self._emitir(log, f"😰 {heroi.nome} hesitou em pânico e recuou (+8 Escudo defensivo).")
+            return
+        heroi.em_panico = False
+
+        opcoes = UtilityAI.avaliar_acoes(
+            heroi,
+            sessao.esquadrao,
+            sessao.inimigos,
+            diretriz=sessao.diretriz,
+            mortes_na_missao=sessao.mortes_na_missao,
+            modificador_id=sessao.modificador_id,
+            foco_modo=sessao.foco_modo,
+        )
+        if not opcoes:
+            return
+
+        escolha = opcoes[0]
+        if self.mostrar_scores_ai:
+            top_txt = " | ".join(f"{o['motivo']} ({o['score']})" for o in opcoes[:2])
+            self._emitir(log, f"   [AI {heroi.nome}] {top_txt}")
+
+        acao = escolha["acao"]
+        alvo = escolha["alvo"]
+
+        if acao == "defender":
+            ganho = 14 + int(heroi.defesa_combate * 0.7)
+            heroi.escudo += ganho
+            self._emitir(log, f"🛡️ {heroi.nome} assumiu postura defensiva (+{ganho} Escudo).")
+            return
+
+        if acao == "suporte":
+            cura = int(round(12 + heroi.atk_combate * 0.35))
+            antes = alvo.hp
+            alvo.hp = min(alvo.hp_max_combate, alvo.hp + cura)
+            real = alvo.hp - antes
+            alvo.trauma = max(0, alvo.trauma - 8)
+            sessao.mvp.registrar_cura(heroi, real)
+            ajustar_laco(heroi, alvo, 3)
+            self._emitir(log, f"🩹 {heroi.nome} apoiou {alvo.nome} (+{real} HP, -8 trauma).")
+            return
+
+        if acao == "habilidade":
+            heroi.cooldown_habilidade = COOLDOWNS_HABILIDADES.get(heroi.classe, 3)
+            if heroi.classe == "Clérigo":
+                cura = int(round(26 + heroi.atk_combate * 1.15))
+                antes = alvo.hp
+                alvo.hp = min(alvo.hp_max_combate, alvo.hp + cura)
+                real = alvo.hp - antes
+                alvo.escudo += 16
+                sessao.mvp.registrar_cura(heroi, real)
+                ajustar_laco(heroi, alvo, 4)
+                self._emitir(log, f"✨ {heroi.nome} usou Bênção de Luz em {alvo.nome} (+{real} HP, +16 Escudo)!")
+                return
+
+            if heroi.classe == "Mago":
+                alvos = vivos_ini[:3]
+                self._emitir(log, f"🔮 {heroi.nome} lançou Explosão Arcana!")
+                for inimigo in alvos:
+                    dano = self._aplicar_dano_em_inimigo(
+                        sessao, heroi, inimigo, heroi.atk_combate * 0.95, ignora_def_frac=0.35, buffer=log
+                    )
+                    self._emitir(log, f"   → {inimigo.nome}: -{dano} HP")
+                return
+
+            if heroi.classe == "Arqueiro":
+                dano = self._aplicar_dano_em_inimigo(
+                    sessao, heroi, alvo, heroi.atk_combate * 1.60, ignora_def_frac=0.50, buffer=log
+                )
+                self._emitir(log, f"🏹 {heroi.nome} disparou Flecha Perfurante em {alvo.nome}: -{dano} HP!")
+                return
+
+            if heroi.classe == "Guerreiro":
+                heroi.escudo += 22
+                dano = self._aplicar_dano_em_inimigo(
+                    sessao, heroi, alvo, heroi.atk_combate * 1.35, ignora_def_frac=0.0, buffer=log
+                )
+                self._emitir(log, f"⚔️ {heroi.nome} usou Golpe de Égide em {alvo.nome}: -{dano} HP (+22 Escudo)!")
+                return
+
+        # Ataque básico (sujeito a erro na Névoa)
+        p_erro = chance_erro_na_nevoa(heroi, sessao.modificador_id)
+        if p_erro > 0 and self.rng.random() < p_erro:
+            self._emitir(log, f"🌫️ {heroi.nome} errou o golpe em {alvo.nome} por causa da névoa!")
+            return
+        dano = self._aplicar_dano_em_inimigo(sessao, heroi, alvo, heroi.atk_combate, buffer=log)
+        self._emitir(log, f"🗡️ {heroi.nome} atacou {alvo.nome}: -{dano} HP.")
+
+    def _executar_acoes_inimigos(self, sessao, log, apenas_emboscada=False):
+        vivos_ini = [i for i in sessao.inimigos if i.vivo and i.hp > 0]
+        for ini in vivos_ini:
+            vivos_ali = [h for h in sessao.esquadrao if h.vivo and h.hp > 0]
+            if not vivos_ali:
+                break
+
+            mult_sangue = 1.25 if sessao.modificador_id == "sangue" else 1.0
+            dano_bruto = ini.atk * mult_sangue * (0.75 if apenas_emboscada else 1.0)
+
+            # Em Defesa do Selo, parte dos ataques mira o Selo Rúnico
+            if sessao.modificador_id == "defesa" and sessao.selo_runico > 0 and self.rng.random() < 0.45:
+                dano_selo = max(4, int(round(dano_bruto * 0.85)))
+                sessao.selo_runico = max(0, sessao.selo_runico - dano_selo)
+                self._emitir(log, f"🧱 {ini.nome} golpeou o Selo Rúnico: -{dano_selo} ({sessao.selo_runico}/{sessao.selo_max}).")
+                continue
+
+            # Guerreiros atraem um pouco mais de agressão
+            pesos = [2.0 if h.classe == "Guerreiro" else 1.0 for h in vivos_ali]
+            alvo = self.rng.choices(vivos_ali, weights=pesos, k=1)[0]
+            restante, absorvido = self._aplicar_dano_em_heroi(sessao, alvo, dano_bruto, buffer=log)
+            extra = f" ({absorvido} bloqueado)" if absorvido > 0 else ""
+            self._emitir(log, f"👹 {ini.nome} atacou {alvo.nome}: -{restante} HP{extra}.")
+
+        # Mecânicas de chefe nomeado (Fúria e Ataque em Área)
+        if not apenas_emboscada:
+            for ini in [i for i in sessao.inimigos if i.vivo and i.chefe and getattr(i, "marco_spec", None)]:
+                linhas_chefe = []
+                processar_mecanica_chefe(
+                    ini, sessao.esquadrao, sessao.turno,
+                    log_fn=linhas_chefe.append, mvp_tracker=sessao.mvp
+                )
+                for linha in linhas_chefe:
+                    self._emitir(log, linha)
+
+    def _checar_fim(self, sessao, log):
+        vivos_ali = [h for h in sessao.esquadrao if h.vivo and h.hp > 0]
+        vivos_ini = [i for i in sessao.inimigos if i.vivo and i.hp > 0]
+
+        if not vivos_ali:
+            self._finalizar_sessao(sessao, "derrota", log)
+            return True
+        if sessao.modificador_id == "defesa" and sessao.selo_runico <= 0:
+            self._emitir(log, "💔 O Selo Rúnico se despedaçou!")
+            self._finalizar_sessao(sessao, "derrota", log)
+            return True
+        if not vivos_ini:
+            self._finalizar_sessao(sessao, "vitoria", log)
+            return True
+        return False
+
+    def _finalizar_sessao(self, sessao, resultado, log):
+        if sessao.encerrada:
+            return
+        sessao.encerrada = True
+        sessao.resultado = resultado
+        sessao.mvp.atualizar_vivos(sessao.esquadrao)
+
+        # Permadeath efetiva no elenco + memorial
+        for h in sessao.esquadrao:
+            if not h.vivo:
+                if h in self.jogo.herois:
+                    self.jogo.herois.remove(h)
+                self.jogo.memorial.append({
+                    "nome": h.nome,
+                    "classe": h.classe,
+                    "estrelas": h.estrelas,
+                    "andar": sessao.andar,
+                    "abates": h.abates,
+                })
+
+        if resultado == "vitoria":
+            mult_duplo = 2.0 if sessao.modificador_id == "chefe_duplo" else 1.0
+            mult_marco = 1.5 if sessao.chefe_marco_nome else 1.0
+            mult_comp = sessao.comp_bonus.get("bonus_ouro_mult", 1.0)
+            ouro_base = (45 + sessao.andar * 22) * mult_duplo * mult_marco
+            sessao.saques_ouro = int(round(ouro_base * mult_comp))
+            sessao.saques_gemas = int(round((25 + (35 if sessao.andar % 5 == 0 else 0)) * (1.2 if mult_duplo > 1 else 1.0)))
+
+            mats = {
+                "Sucata de Ferro": self.rng.randint(1, 3),
+                "Couro Sombrio": self.rng.randint(0, 2),
+            }
+            if sessao.andar >= 2 and self.rng.random() < 0.65:
+                mats["Pedra Rúnica"] = self.rng.randint(1, 2 if sessao.andar % 5 == 0 else 1)
+            if sessao.andar % 5 == 0 or (sessao.andar >= 4 and self.rng.random() < 0.30):
+                mats["Essência Abissal"] = 1
+            sessao.saques_materiais = {k: v for k, v in mats.items() if v > 0}
+
+            self.jogo.ouro += sessao.saques_ouro
+            self.jogo.gemas += sessao.saques_gemas
+            for m, q in sessao.saques_materiais.items():
+                self.jogo.materiais[m] = self.jogo.materiais.get(m, 0) + q
+
+            # Itens de aliados caídos são recuperados APENAS na vitória
+            for item in sessao.itens_caidos:
+                self.jogo.armazem.append(item)
+
+            sobreviventes = [h for h in sessao.esquadrao if h.vivo]
+            for h in sobreviventes:
+                h.missoes_sobrevividas += 1
+                h.ganhar_xp(35 + sessao.andar * 12)
+                reduzir_trauma(h, 6, log_fn=lambda msg: self._emitir(log, msg))
+                if not h.despertado and self.rng.random() < 0.12:
+                    if anunciar_despertar(h, rng=self.rng, log_fn=lambda msg: self._emitir(log, msg)):
+                        sessao.despertados_sessao.append(h.nome)
+
+            if len(sobreviventes) >= 2:
+                for i in range(len(sobreviventes)):
+                    for j in range(i + 1, len(sobreviventes)):
+                        ajustar_laco(sobreviventes[i], sobreviventes[j], 4)
+
+            self._emitir(log, f"🏆 VITÓRIA no Andar {sessao.andar}! +{sessao.saques_ouro} Ouro, +{sessao.saques_gemas} Gemas.")
+            if sessao.itens_caidos:
+                self._emitir(log, f"🎒 {len(sessao.itens_caidos)} equipamento(s) de aliados caídos foram recuperados.")
+
+            self.jogo.andar += 1
+            # Sorteia possível sala de evento antes do próximo andar
+            self.jogo.sala_evento_ativa = sortear_sala_evento(self.jogo.andar, rng=self.rng)
+            if self.jogo.sala_evento_ativa:
+                self._emitir(log, f"🧭 Próximo patamar: sala de evento encontrada — {self.jogo.sala_evento_ativa['nome']}!")
+        elif resultado == "recuo":
+            self._emitir(log, f"🏳️ Recuo tático do Andar {sessao.andar}. Itens de aliados caídos foram perdidos.")
+            for h in sessao.esquadrao:
+                if h.vivo:
+                    h.trauma = min(100, h.trauma + 5)
+        else:
+            self._emitir(log, f"💀 DERROTA no Andar {sessao.andar}. Itens de caídos foram perdidos na Torre.")
+            for h in sessao.esquadrao:
+                if h.vivo:
+                    h.trauma = min(100, h.trauma + 10)
+
+        # Restaura sobreviventes para o Lobby
+        for h in sessao.esquadrao:
+            if h.vivo:
+                h.restaurar_pos_combate()
+
+        self.jogo.salvar_jogo()
+
+    def executar_turno(self, sessao, diretriz=None):
+        if sessao.encerrada:
+            return sessao
+        if diretriz is not None:
+            sessao.diretriz = diretriz
+
+        log = []
+        self.preparar_inicio_turno(sessao, log)
+        if self._checar_fim(sessao, log):
+            sessao.adicionar_bloco(f"Turno {sessao.turno}", log)
             return sessao
 
-        ordem = str(ordem).strip()
-        if ordem == "4":
-            return self.recuar_sessao(sessao)
+        if sessao.foco_modo:
+            self._emitir(log, f"🎯 Sinal de Foco ativo: {sessao.foco_modo} ({sessao.foco_turnos_restantes} turno(s) restante(s)).")
 
-        if ordem not in ("1", "2", "3"):
-            ordem = "1"
+        for h in sessao.esquadrao:
+            if h.vivo and h.hp > 0:
+                self._executar_acao_heroi(sessao, h, log)
+                if self._checar_fim(sessao, log):
+                    sessao.adicionar_bloco(f"Turno {sessao.turno}", log)
+                    return sessao
 
-        mod_atk, mod_def_ordem, mod_def_selo = 1.0, 1.0, 1.0
-        if ordem == "2":
-            mod_atk, mod_def_ordem = 1.25, 0.80
-        elif ordem == "3":
-            mod_atk, mod_def_ordem, mod_def_selo = 0.80, 1.35, 0.75
+        self._executar_acoes_inimigos(sessao, log)
+        self._checar_fim(sessao, log)
+        avancar_turno_foco(sessao)
 
-        self._sessao_log = sessao
-        try:
-            sessao.iniciar_bloco(f"Turno {sessao.turno} — {ORDEM_ROTULOS[ordem]}")
-
-            # --- FASE AUTÔNOMA DOS HERÓIS (UTILITY AI) ---
-            for h in sessao.esquadrao:
-                if not h.vivo or not any(i.vivo for i in sessao.inimigos):
-                    continue
-                self._pausa()
-
-                ranking_acoes = UtilityAI.avaliar_acoes(
-                    heroi=h,
-                    esquadrao=sessao.esquadrao,
-                    inimigos=sessao.inimigos,
-                    ordem_mestre=ordem,
-                    aliado_morreu=sessao.aliado_morreu_na_missao,
-                    contexto_andar=sessao.contexto_andar,
-                )
-
-                acao_escolhida, score_vencedor, alvo = ranking_acoes[0]
-
-                if self.jogo.mostrar_scores_ia and len(ranking_acoes) > 1:
-                    segunda_acao, segundo_score, _ = ranking_acoes[1]
-                    self._log(
-                        f"    [Utility AI | {h.nome}] {acao_escolhida} ({score_vencedor:.1f} pts) "
-                        f"> {segunda_acao} ({segundo_score:.1f} pts)"
-                    )
-
-                abatidos = self.executar_acao_heroi(
-                    h, acao_escolhida, alvo, sessao.esquadrao, sessao.inimigos, mod_atk, sessao.contexto_andar
-                )
-                for abatido in abatidos:
-                    self.coletar_drops_inimigo(abatido, sessao.saque_materiais, sessao.saque_equipamentos)
-
-            # --- FASE DOS INIMIGOS ---
-            morte_ini, selo_destruido = self.executar_fase_inimigos(
-                sessao.esquadrao, sessao.inimigos, mod_def_ordem, mod_def_selo,
-                sessao.contexto_andar, sessao.itens_de_caidos, sessao.traumas_novos
-            )
-            if morte_ini:
-                sessao.aliado_morreu_na_missao = True
-            if selo_destruido:
-                sessao.selo_destruido = True
-
-            # --- FASE DO MIASMA VENENOSO ---
-            if not sessao.selo_destruido and sessao.mod_chave == "veneno":
-                morte_ven = self.executar_miasma_venenoso(
-                    sessao.esquadrao, sessao.inimigos, sessao.itens_de_caidos, sessao.traumas_novos,
-                    sessao.saque_materiais, sessao.saque_equipamentos
-                )
-                if morte_ven:
-                    sessao.aliado_morreu_na_missao = True
-
-            sessao.contexto_andar["emboscada_recente"] = False
-
-            selo = sessao.contexto_andar["selo"]
-            turnos_objetivo = sessao.contexto_andar["turnos_objetivo"]
-            if (sessao.mod_chave == "defesa"
-                    and not sessao.selo_destruido
-                    and selo and selo["hp"] > 0
-                    and any(h.vivo for h in sessao.esquadrao)
-                    and sessao.turno >= turnos_objetivo):
-                sessao.defesa_vencida = True
-                self._log(
-                    f"\n  *** [RITUAL COMPLETO!] O {selo['nome']} repeliu os invasores "
-                    f"restantes após {turnos_objetivo} turnos! ***"
-                )
-
-            batalha_encerrada = (
-                sessao.selo_destruido
-                or sessao.defesa_vencida
-                or (not any(h.vivo for h in sessao.esquadrao))
-                or (not any(i.vivo for i in sessao.inimigos))
-            )
-
-            if batalha_encerrada:
-                sessao.iniciar_bloco("Resultado da Expedição")
-                self._finalizar_resultado_missao(sessao)
-            else:
-                for h in sessao.esquadrao:
-                    if h.vivo:
-                        h.atualizar_cooldowns()
-                for ini in sessao.inimigos:
-                    if ini.vivo:
-                        ini.atualizar_status()
-
-                sessao.turno += 1
-                self.preparar_inicio_turno(sessao)
-        finally:
-            self._sessao_log = None
-
+        sessao.adicionar_bloco(f"Turno {sessao.turno}", log)
+        self._pausar()
         return sessao
 
     def recuar_sessao(self, sessao):
-        if sessao.finalizado:
+        if sessao.encerrada:
             return sessao
-
-        self._sessao_log = sessao
-        try:
-            sessao.iniciar_bloco("Recuo Tático")
-            self._log("[RECUO TÁTICO] Você ordenou retirada imediata! O esquadrão escapou com vida, mas abandonou o saque.")
-            if sessao.itens_de_caidos:
-                self._log(
-                    f"  [!] Na fuga, {len(sessao.itens_de_caidos)} equipamento(s) de aliados caídos foram perdidos para sempre."
-                )
-            for h in sessao.esquadrao:
-                if h.vivo:
-                    h.finalizar_combate()
-            sessao.finalizado = True
-            sessao.resultado = "recuo"
-            self.jogo.salvar_jogo()
-        finally:
-            self._sessao_log = None
-
+        log = []
+        self._finalizar_sessao(sessao, "recuo", log)
+        sessao.adicionar_bloco("Recuo", log)
         return sessao
 
-    # ------------------------------------------
-    # INTERFACE DE TERMINAL (MANTIDA PARA main.py)
-    # ------------------------------------------
-
     def selecionar_esquadrao(self):
-        if not self.jogo.herois:
-            print("\n[!] Você não tem heróis vivos! Invoque no Gacha primeiro.")
-            return []
+        vivos = self.jogo.herois
+        print("\n=== Selecione até 4 heróis (ex.: 1,2,3) ===")
+        for idx, h in enumerate(vivos, start=1):
+            print(f"{idx}. {h.nome} ({h.classe} {h.estrelas}★ Nv.{h.nivel}) HP {h.hp_max} | ATK {h.atk} | DEF {h.defesa}")
+        bruto = input("Escolha (Enter para os 4 primeiros): ").strip()
+        if not bruto:
+            return vivos[:4]
+        escolhidos = []
+        for parte in bruto.split(","):
+            if parte.strip().isdigit():
+                pos = int(parte.strip()) - 1
+                if 0 <= pos < len(vivos) and vivos[pos] not in escolhidos:
+                    escolhidos.append(vivos[pos])
+        return escolhidos[:4] if escolhidos else vivos[:4]
 
-        mod_info = MODIFICADORES_ANDAR[self.jogo.modificador_andar]
-        esquadrao = []
-        print(f"\n--- MONTAR ESQUADRÃO PARA O ANDAR {self.jogo.andar} (Máx: 3 heróis) ---")
-        print(f"[INTEL DO ANDAR] {mod_info['nome'].upper()}: {mod_info['desc']}")
-        if mod_info["mult_ouro"] > 1.0 or mod_info["bonus_gemas"] > 0:
-            pct_ouro = int(round((mod_info["mult_ouro"] - 1.0) * 100))
-            print(f"                 Bônus de recompensa: +{pct_ouro}% Ouro | +{mod_info['bonus_gemas']} Gemas")
-
-        while len(esquadrao) < 3 and len(esquadrao) < len(self.jogo.herois):
-            disponiveis = [h for h in self.jogo.herois if h not in esquadrao]
-            for i, h in enumerate(disponiveis):
-                print(f"[{i + 1}] {h}")
-                print(f"     {h.resumo_equipamentos()}")
-                print(f"     Skills: {h.resumo_habilidades()}")
-                sinergias = []
-                for sel in esquadrao:
-                    nv, rot, bonus = classificar_laco(h.obter_pontos_laco(sel))
-                    if nv > 0:
-                        sinergias.append(f"{sel.nome} [{rot} +{int(bonus * 100)}%]")
-                if sinergias:
-                    print(f"     Sinergia c/ esquadrão: {', '.join(sinergias)}")
-            print("[0] Iniciar missão com esquadrão atual")
-
-            escolha = input(f"Selecionar membro ({len(esquadrao)}/3): ").strip()
-            if escolha == "0":
-                break
-            if escolha.isdigit() and 1 <= int(escolha) <= len(disponiveis):
-                esquadrao.append(disponiveis[int(escolha) - 1])
-        return esquadrao
-
-    def executar_andar(self):
+    def executar_andar(self, diretriz="equilibrado"):
         esquadrao = self.selecionar_esquadrao()
         if not esquadrao:
-            return
-
-        sessao = self.iniciar_sessao(esquadrao)
-
-        while not sessao.finalizado:
-            self._exibir_estado_turno(
-                sessao.turno, sessao.mod_info, sessao.esquadrao, sessao.inimigos, sessao.contexto_andar
-            )
-            print("\nDiretriz do Mestre:")
-            desc_ordem3 = (
-                "Defesa Fechada (-ATK/+DEF/Selo -25% dano)"
-                if sessao.mod_chave == "defesa"
-                else "Defesa Fechada (-ATK/+DEF)"
-            )
-            print(f"[1] Manter Formação  [2] Pressão Total (+ATK/-DEF)  [3] {desc_ordem3}  [4] Recuar da Torre")
-            ordem = input("Ordem: ").strip()
-            self.executar_turno(sessao, ordem)
-
-    # ------------------------------------------
-    # REGRAS DE COMBATE
-    # ------------------------------------------
-
-    def processar_trauma_morte(self, caido, esquadrao, traumas_novos):
-        for h in list(self.jogo.herois):
-            if h.id == caido.id:
-                continue
-
-            pts = h.obter_pontos_laco(caido)
-            nv_laco, rotulo_laco, _ = classificar_laco(pts)
-            h.lacos.pop(caido.id, None)
-
-            if h in esquadrao and h.vivo:
-                if h.possui_talento("inquebravel"):
-                    h.determinacao_inquebravel = True
-                    if nv_laco >= 1:
-                        self._log(f"  [VONTADE INQUEBRÁVEL] {h.nome} recusou o desespero diante da queda de {caido.nome}!")
-                        self._log("    -> Imune ao choque e ao medo; +12% ATK / +10% DEF neste combate!")
-                    continue
-
-                if nv_laco >= 1:
-                    missoes = nv_laco + 1
-                    h.aplicar_trauma(caido.nome, nv_laco, missoes)
-                    traumas_novos.add(h.id)
-
-                    if nv_laco >= 2 and h.personalidade in ("Corajoso", "Impulsivo"):
-                        h.furia_vinganca = True
-                        h.choque_luto = False
-                        self._log(f"  [FÚRIA VINGADORA!] {h.nome} testemunhou a morte de {caido.nome} [{rotulo_laco}]!")
-                        self._log("    -> +20% ATK / -10% DEF neste combate; medo substituído por raiva!")
-                    else:
-                        h.choque_luto = True
-                        self._log(f"  [CHOQUE / TRAUMA Nv.{nv_laco}] {h.nome} ficou devastado com a queda de {caido.nome} [{rotulo_laco}]!")
-                        self._log(f"    -> -10% ATK/DEF e alto risco de pânico (Trauma por {missoes} missão(ões)).")
-            elif nv_laco >= 2 and not h.possui_talento("inquebravel"):
-                h.aplicar_trauma(caido.nome, 1, 1)
-                self._log(f"  [LUTO NO LOBBY] A notícia da morte de {caido.nome} abalou {h.nome} (Trauma Nv.1 por 1 missão).")
-
-        for sobrevivente in esquadrao:
-            if sobrevivente.vivo and sobrevivente.id != caido.id:
-                sobrevivente.atualizar_sinergia_combate(esquadrao)
-
-    def processar_morte_heroi(self, alvo_h, esquadrao, itens_de_caidos, traumas_novos, causa):
-        alvo_h.hp = 0
-        alvo_h.vivo = False
-
-        for slot in ("Arma", "Armadura"):
-            if alvo_h.equipamentos[slot]:
-                itens_de_caidos.append(alvo_h.equipamentos[slot])
-                alvo_h.equipamentos[slot] = None
-        if alvo_h.inventario:
-            itens_de_caidos.extend(alvo_h.inventario)
-            alvo_h.inventario.clear()
-
-        if alvo_h in self.jogo.herois:
-            self.jogo.herois.remove(alvo_h)
-        self.jogo.memorial.append((alvo_h, self.jogo.andar))
-        self._log(
-            f"\n  [† MORTE PERMANENTE †] {alvo_h.nome} ({'★' * alvo_h.estrelas}) "
-            f"{causa} no Andar {self.jogo.andar} e foi apagado para sempre!"
-        )
-        self.processar_trauma_morte(alvo_h, esquadrao, traumas_novos)
-        self._log("")
-
-    def checar_quase_morte_e_despertar(self, alvo_h, esquadrao):
-        ratio = alvo_h.hp / alvo_h.hp_max_total
-        if ratio <= 0.35:
-            alvo_h.esteve_quase_morto = True
-            if (not alvo_h.talento_desperto
-                    and ratio <= 0.30
-                    and (alvo_h.expedicoes_sobrevividas >= 1 or alvo_h.abates >= 3)
-                    and random.random() < 0.25):
-                info = alvo_h.aplicar_despertar(
-                    f"à beira da morte no Andar {self.jogo.andar}",
-                    em_combate=True
-                )
-                if info:
-                    anunciar_despertar(alvo_h, info, "DIANTE DA MORTE NA TORRE!", log_fn=self._log)
-                    alvo_h.atualizar_sinergia_combate(esquadrao)
-
-    def verificar_despertar_pos_vitoria(self, heroi, superou_trauma):
-        if heroi.talento_desperto:
-            return
-
-        chance = 0.0
-        motivo = ""
-        andar = self.jogo.andar
-
-        if heroi.abateu_chefe_na_missao and heroi.esteve_quase_morto:
-            chance = 1.0
-            motivo = f"à beira da morte ao abater um Chefe no Andar {andar}"
-        elif superou_trauma:
-            chance = 0.55
-            motivo = f"ao superar o luto após o Andar {andar}"
-        elif heroi.abateu_chefe_na_missao:
-            chance = 0.45
-            motivo = f"após abater um Chefe no Andar {andar}"
-        elif heroi.esteve_quase_morto and heroi.expedicoes_sobrevividas >= 1:
-            chance = 0.35
-            motivo = f"após sobreviver por um fio no Andar {andar}"
-        elif heroi.abates >= 8 or heroi.expedicoes_sobrevividas >= 4:
-            chance = 0.25
-            motivo = f"pela maestria veterana no Andar {andar}"
-
-        if chance > 0 and random.random() < chance:
-            info = heroi.aplicar_despertar(motivo, em_combate=False)
-            if info:
-                anunciar_despertar(heroi, info, f"Provado na Torre ({motivo})", log_fn=self._log)
-
-    def _logar_curas_abate(self, heroi, cura_exec, cura_sangue):
-        if cura_exec:
-            self._log(f"    + [Executor Implacável] {heroi.nome} absorveu o ímpeto (+{cura_exec} HP).")
-        if cura_sangue:
-            self._log(f"    + [Lua de Sangue] Sede de batalha restaurou {heroi.nome} (+{cura_sangue} HP).")
-
-    def aplicar_dano_inimigo(self, heroi, alvo, atk_efetivo, fator_def=0.5, acao="Ataque Padrão", mod_chave="padrao"):
-        if mod_chave == "nevoa" and random.random() < chance_erro_na_nevoa(heroi, acao):
-            return 0, False, 0, 0, True
-
-        atk_calc = atk_efetivo * (1.25 if mod_chave == "sangue" else 1.0)
-        def_alvo = alvo.defesa_efetiva * (0.85 if mod_chave == "sangue" else 1.0)
-        fator_def_calc = fator_def
-
-        if heroi.possui_talento("tatico") and (alvo.def_reduzida_turnos > 0 or alvo.defesa_efetiva >= 8):
-            atk_calc *= 1.12
-        if heroi.possui_talento("executor") and (alvo.hp / alvo.hp_max) < 0.45:
-            atk_calc *= 1.35
-        if heroi.possui_talento("frenesi"):
-            fator_def_calc *= 0.75
-
-        dano = max(1, int(atk_calc - (def_alvo * fator_def_calc) + random.randint(-2, 3)))
-        alvo.hp -= dano
-        morto = False
-        cura_exec = 0
-        cura_sangue = 0
-
-        if alvo.hp <= 0:
-            alvo.hp = 0
-            heroi.abates += 1
-            if alvo.chefe:
-                heroi.abates_chefe += 1
-                heroi.abateu_chefe_na_missao = True
-            if heroi.possui_talento("executor"):
-                cura_exec = max(6, int(heroi.hp_max_total * 0.12))
-                heroi.hp = min(heroi.hp_max_total, heroi.hp + cura_exec)
-            if mod_chave == "sangue":
-                cura_sangue = max(4, int(heroi.hp_max_total * 0.08))
-                heroi.hp = min(heroi.hp_max_total, heroi.hp + cura_sangue)
-            morto = True
-        return dano, morto, cura_exec, cura_sangue, False
-
-    def executar_acao_heroi(self, heroi, acao, alvo, esquadrao, inimigos, mod_atk, contexto_andar):
-        abatidos = []
-        mod_chave = contexto_andar["modificador"]
-
-        if acao in MAPA_COOLDOWN_HABILIDADES:
-            cd_base = MAPA_COOLDOWN_HABILIDADES[acao]
-            if heroi.possui_talento("tatico"):
-                cd_base = max(1, cd_base - 1)
-            heroi.cooldowns[acao] = cd_base
-            heroi.habilidade_usada_turno = acao
-
-        # --- AÇÕES BÁSICAS ---
-        if acao == "Hesitar (Pânico)":
-            motivo = "pelo trauma" if (heroi.trauma or heroi.choque_luto) else "por medo"
-            self._log(f"  > {heroi.nome} [{heroi.personalidade}] entrou em PÂNICO ({motivo}) e travou no lugar!")
-            return abatidos
-
-        if heroi.possui_talento("sobrevivencia") and (heroi.hp / heroi.hp_max_total) < 0.40:
-            regen = max(4, int(heroi.hp_max_total * 0.08))
-            heroi.hp = min(heroi.hp_max_total, heroi.hp + regen)
-            self._log(f"    [Instinto de Sobrevivência] {heroi.nome} recuperou o fôlego (+{regen} HP).")
-
-        if acao == "Postura Defensiva":
-            cura = int(heroi.hp_max_total * 0.12)
-            heroi.hp = min(heroi.hp_max_total, heroi.hp + cura)
-            heroi.mult_def_turno = 1.45
-            if mod_chave == "veneno":
-                heroi.veneno_mitigado_turno = True
-                self._log(f"  > {heroi.nome} assumiu Postura Defensiva (+45% DEF, +{cura} HP e -50% veneno no turno).")
-            else:
-                self._log(f"  > {heroi.nome} assumiu Postura Defensiva (+45% DEF) e recuperou {cura} HP.")
-            return abatidos
-
-        if acao == "Curar Aliado":
-            mult_classe = 1.45 if heroi.classe == "Clérigo" else 0.70
-            cura = max(5, int(heroi.atk_combate * mult_classe))
-            alvo.hp = min(alvo.hp_max_total, alvo.hp + cura)
-            extra_veneno = ""
-            if mod_chave == "veneno":
-                alvo.veneno_mitigado_turno = True
-                extra_veneno = " e mitigou o veneno"
-            tipo_cura = "conjurou cura divina em" if heroi.classe == "Clérigo" else "aplicou primeiros socorros em"
-            self._log(f"  > {heroi.nome} {tipo_cura} {alvo.nome} (+{cura} HP{extra_veneno})!")
-            if alvo.id != heroi.id:
-                registrar_ganho_laco(heroi, alvo, 4, log_fn=self._log)
-            return abatidos
-
-        if acao == "Proteger Aliado":
-            heroi.mult_def_turno = 1.30
-            heroi.bonus_aggro_turno = 6
-            self._log(f"  > {heroi.nome} avançou à frente de {alvo.nome}, atraindo a atenção dos inimigos (+Aggro, +30% DEF)!")
-            if alvo.id != heroi.id:
-                registrar_ganho_laco(heroi, alvo, 5, log_fn=self._log)
-            return abatidos
-
-        if acao == "Proteger o Selo":
-            heroi.mult_def_turno = 1.35
-            heroi.bonus_aggro_turno = 14
-            heroi.protegendo_selo_turno = True
-            self._log(f"  > [DEFESA] {heroi.nome} posicionou-se diante do Selo Rúnico (+14 Aggro, +35% DEF), interceptando invasores!")
-            for aliado in esquadrao:
-                if aliado.vivo and aliado.id != heroi.id:
-                    registrar_ganho_laco(heroi, aliado, 2, log_fn=self._log)
-            return abatidos
-
-        # --- HABILIDADES ESPECIAIS: GUERREIRO ---
-        if acao == "Golpe Esmagador":
-            atk_ef = heroi.atk_combate * mod_atk * 1.65
-            dano, morto, c_exec, c_sangue, errou = self.aplicar_dano_inimigo(
-                heroi, alvo, atk_ef, fator_def=0.5, acao=acao, mod_chave=mod_chave
-            )
-            if errou:
-                self._log(f"  > [SKILL] {heroi.nome} desferiu Golpe Esmagador, mas {alvo.nome} desapareceu na Névoa Densa (ERROU | CD: {heroi.cooldowns[acao]})!")
-                return abatidos
-            self._log(f"  > [SKILL] {heroi.nome} desferiu Golpe Esmagador em {alvo.nome} ({dano} de dano | CD: {heroi.cooldowns[acao]})!")
-            if morto:
-                self._log(f"    * {alvo.nome} foi esmagado por {heroi.nome}!")
-                self._logar_curas_abate(heroi, c_exec, c_sangue)
-                abatidos.append(alvo)
-            else:
-                alvo.def_reduzida_turnos = 2
-                self._log(f"    ~ Armadura de {alvo.nome} rachada (-35% DEF por 2 turnos)!")
-            return abatidos
-
-        if acao == "Bastião de Ferro":
-            cura = int(heroi.hp_max_total * 0.15)
-            heroi.hp = min(heroi.hp_max_total, heroi.hp + cura)
-            heroi.mult_def_turno = 1.70
-            heroi.bonus_aggro_turno = 12
-            if mod_chave == "defesa":
-                heroi.protegendo_selo_turno = True
-            self._log(f"  > [SKILL] {heroi.nome} ergueu Bastião de Ferro (+70% DEF, +12 Aggro, +{cura} HP | CD: {heroi.cooldowns[acao]})!")
-            return abatidos
-
-        # --- HABILIDADES ESPECIAIS: ARQUEIRO ---
-        if acao == "Tiro Perfurante":
-            atk_ef = heroi.atk_combate * mod_atk * 1.55
-            dano, morto, c_exec, c_sangue, errou = self.aplicar_dano_inimigo(
-                heroi, alvo, atk_ef, fator_def=0.0, acao=acao, mod_chave=mod_chave
-            )
-            if errou:
-                self._log(f"  > [SKILL] {heroi.nome} disparou Tiro Perfurante na Névoa Densa, mas errou {alvo.nome} (CD: {heroi.cooldowns[acao]})!")
-                return abatidos
-            self._log(f"  > [SKILL] {heroi.nome} disparou Tiro Perfurante em {alvo.nome} ({dano} de dano real | CD: {heroi.cooldowns[acao]})!")
-            if morto:
-                self._log(f"    * {alvo.nome} foi abatido por {heroi.nome}!")
-                self._logar_curas_abate(heroi, c_exec, c_sangue)
-                abatidos.append(alvo)
-            return abatidos
-
-        if acao == "Saraivada de Flechas":
-            vivos_ini = [i for i in inimigos if i.vivo]
-            atk_ef = heroi.atk_combate * mod_atk * 0.90
-            self._log(f"  > [SKILL] {heroi.nome} lançou Saraivada de Flechas em todos os inimigos (CD: {heroi.cooldowns[acao]})!")
-            for ini in vivos_ini:
-                dano, morto, c_exec, c_sangue, errou = self.aplicar_dano_inimigo(
-                    heroi, ini, atk_ef, fator_def=0.45, acao=acao, mod_chave=mod_chave
-                )
-                if errou:
-                    self._log(f"    - {ini.nome} escapou da flecha na Névoa!")
-                    continue
-                self._log(f"    - {ini.nome} sofreu {dano} de dano!")
-                if morto:
-                    self._log(f"      * {ini.nome} foi abatido por {heroi.nome}!")
-                    self._logar_curas_abate(heroi, c_exec, c_sangue)
-                    abatidos.append(ini)
-            return abatidos
-
-        # --- HABILIDADES ESPECIAIS: MAGO ---
-        if acao == "Bola de Fogo":
-            vivos_ini = [i for i in inimigos if i.vivo]
-            atk_ef = heroi.atk_combate * mod_atk * 1.15
-            self._log(f"  > [SKILL] {heroi.nome} conjurou Bola de Fogo em área (CD: {heroi.cooldowns[acao]})!")
-            for ini in vivos_ini:
-                dano, morto, c_exec, c_sangue, errou = self.aplicar_dano_inimigo(
-                    heroi, ini, atk_ef, fator_def=0.125, acao=acao, mod_chave=mod_chave
-                )
-                if errou:
-                    self._log(f"    - {ini.nome} evitou o impacto na Névoa!")
-                    continue
-                self._log(f"    - {ini.nome} queimou sofrendo {dano} de dano!")
-                if morto:
-                    self._log(f"      * {ini.nome} foi incinerado por {heroi.nome}!")
-                    self._logar_curas_abate(heroi, c_exec, c_sangue)
-                    abatidos.append(ini)
-            return abatidos
-
-        if acao == "Barreira Arcana":
-            valor_escudo = max(12, int(heroi.atk_combate * 1.2 + alvo.hp_max_total * 0.15))
-            alvo.escudo += valor_escudo
-            self._log(f"  > [SKILL] {heroi.nome} envolveu {alvo.nome} em Barreira Arcana (+{valor_escudo} Escudo | CD: {heroi.cooldowns[acao]})!")
-            if alvo.id != heroi.id:
-                registrar_ganho_laco(heroi, alvo, 4, log_fn=self._log)
-            return abatidos
-
-        # --- HABILIDADES ESPECIAIS: CLÉRIGO ---
-        if acao == "Luz Restauradora":
-            vivos_aliados = [a for a in esquadrao if a.vivo]
-            cura = max(8, int(heroi.atk_combate * 1.15))
-            extra_txt = " e reduziu o veneno" if mod_chave == "veneno" else ""
-            self._log(f"  > [SKILL] {heroi.nome} invocou Luz Restauradora no esquadrão (+{cura} HP a todos{extra_txt} | CD: {heroi.cooldowns[acao]})!")
-            for aliado in vivos_aliados:
-                antes = aliado.hp
-                aliado.hp = min(aliado.hp_max_total, aliado.hp + cura)
-                if mod_chave == "veneno":
-                    aliado.veneno_mitigado_turno = True
-                self._log(f"    + {aliado.nome}: {antes} -> {aliado.hp}/{aliado.hp_max_total} HP")
-                if aliado.id != heroi.id:
-                    registrar_ganho_laco(heroi, aliado, 2, log_fn=self._log)
-            return abatidos
-
-        if acao == "Julgamento Sagrado":
-            atk_ef = heroi.atk_combate * mod_atk * 1.45
-            dano, morto, c_exec, c_sangue, errou = self.aplicar_dano_inimigo(
-                heroi, alvo, atk_ef, fator_def=0.15, acao=acao, mod_chave=mod_chave
-            )
-            if errou:
-                self._log(f"  > [SKILL] {heroi.nome} lançou Julgamento Sagrado, mas {alvo.nome} escapou na Névoa (CD: {heroi.cooldowns[acao]})!")
-            else:
-                self._log(f"  > [SKILL] {heroi.nome} atingiu {alvo.nome} com Julgamento Sagrado ({dano} de dano | CD: {heroi.cooldowns[acao]})!")
-                if morto:
-                    self._log(f"    * {alvo.nome} foi purificado por {heroi.nome}!")
-                    self._logar_curas_abate(heroi, c_exec, c_sangue)
-                    abatidos.append(alvo)
-
-            vivos_aliados = [a for a in esquadrao if a.vivo]
-            if vivos_aliados:
-                aliado_cura = min(vivos_aliados, key=lambda x: x.hp / x.hp_max_total)
-                if aliado_cura.hp < aliado_cura.hp_max_total or mod_chave == "veneno":
-                    cura = max(4, int(heroi.atk_combate * 0.55))
-                    aliado_cura.hp = min(aliado_cura.hp_max_total, aliado_cura.hp + cura)
-                    extra_v = " e mitigou o veneno" if mod_chave == "veneno" else ""
-                    if mod_chave == "veneno":
-                        aliado_cura.veneno_mitigado_turno = True
-                    self._log(f"    + Luz residual curou {aliado_cura.nome} (+{cura} HP{extra_v}).")
-                    if aliado_cura.id != heroi.id:
-                        registrar_ganho_laco(heroi, aliado_cura, 2, log_fn=self._log)
-            return abatidos
-
-        # --- ATAQUES BÁSICOS ---
-        atk_efetivo = heroi.atk_combate * mod_atk
-        if acao == "Golpe Imprudente":
-            atk_efetivo *= 1.35
-            heroi.mult_def_turno = 0.75
-
-        dano, morto, c_exec, c_sangue, errou = self.aplicar_dano_inimigo(
-            heroi, alvo, atk_efetivo, fator_def=0.5, acao=acao, mod_chave=mod_chave
-        )
-        if errou:
-            self._log(f"  > {heroi.nome} tentou [{acao}] contra {alvo.nome}, mas errou na Névoa Densa!")
-            return abatidos
-        self._log(f"  > {heroi.nome} executou [{acao}] contra {alvo.nome} causando {dano} de dano!")
-        if morto:
-            self._log(f"    * {alvo.nome} foi abatido por {heroi.nome}!")
-            self._logar_curas_abate(heroi, c_exec, c_sangue)
-            abatidos.append(alvo)
-        return abatidos
-
-    def coletar_drops_inimigo(self, abatido, saque_materiais, saque_equipamentos):
-        mats_drop, eq_drop = abatido.gerar_drops(self.jogo.andar)
-        if mats_drop:
-            for m, q in mats_drop.items():
-                saque_materiais[m] = saque_materiais.get(m, 0) + q
-            txt_mats = ", ".join(f"+{q} {m}" for m, q in mats_drop.items())
-            self._log(f"    [DROP] {txt_mats}")
-        if eq_drop:
-            saque_equipamentos.append(eq_drop)
-            self._log(f"    [DROP RARO!] {eq_drop}")
-
-    def aplicar_bonus_materiais_modificador(self, mod_chave, saque_materiais):
-        if mod_chave == "emboscada":
-            saque_materiais["Pedra Rúnica"] = saque_materiais.get("Pedra Rúnica", 0) + 1
-            if random.random() < 0.40:
-                saque_materiais["Essência Abissal"] = saque_materiais.get("Essência Abissal", 0) + 1
-        elif mod_chave == "sangue":
-            if self.jogo.andar >= 3 or random.random() < 0.60:
-                saque_materiais["Essência Abissal"] = saque_materiais.get("Essência Abissal", 0) + 1
-        elif mod_chave == "defesa":
-            saque_materiais["Sucata de Ferro"] = saque_materiais.get("Sucata de Ferro", 0) + 2
-            saque_materiais["Pedra Rúnica"] = saque_materiais.get("Pedra Rúnica", 0) + 1
-        elif mod_chave == "veneno":
-            saque_materiais["Couro Sombrio"] = saque_materiais.get("Couro Sombrio", 0) + 1
-            if random.random() < 0.50:
-                saque_materiais["Pedra Rúnica"] = saque_materiais.get("Pedra Rúnica", 0) + 1
-
-    def _gerar_inimigos_e_contexto(self, mod_chave):
-        andar = self.jogo.andar
-        qtd_inimigos = min(4, 1 + (andar // 2) + random.randint(0, 1))
-        eh_chefe_duplo = (mod_chave == "chefe_duplo")
-        eh_chefe = (andar % 3 == 0) or eh_chefe_duplo
-
-        inimigos = []
-        if eh_chefe_duplo:
-            dois_modelos = random.sample(INIMIGOS_BASE, k=2)
-            for modelo in dois_modelos:
-                inimigos.append(
-                    Inimigo(andar, chefe=True, escala_chefe=1.28, tipo_forcado=modelo["nome"])
-                )
-            if andar >= 5:
-                inimigos.append(Inimigo(andar))
-        else:
-            if mod_chave == "emboscada":
-                qtd_inimigos = min(5, qtd_inimigos + 1)
-            inimigos = [Inimigo(andar) for _ in range(qtd_inimigos)]
-            if eh_chefe:
-                inimigos.append(Inimigo(andar, chefe=True))
-
-        selo = None
-        turnos_objetivo = 0
-        if mod_chave == "defesa":
-            turnos_objetivo = 4 if andar <= 4 else 5
-            hp_selo = 100 + (andar * 25)
-            selo = {
-                "nome": "Selo Rúnico",
-                "hp_max": hp_selo,
-                "hp": hp_selo,
-                "defesa": 4 + andar,
-            }
-
-        contexto_andar = {
-            "modificador": mod_chave,
-            "emboscada_recente": False,
-            "selo": selo,
-            "turnos_objetivo": turnos_objetivo,
-        }
-        return inimigos, eh_chefe, eh_chefe_duplo, contexto_andar
-
-    def _exibir_resumo_entrada(self, sessao):
-        selo = sessao.contexto_andar["selo"]
-        turnos_objetivo = sessao.contexto_andar["turnos_objetivo"]
-        self._log("==========================================")
-        self._log(f" ENTRANDO NO ANDAR {sessao.andar} {'(ANDAR DE CHEFE!)' if sessao.eh_chefe else ''}")
-        self._log(f" MODIFICADOR: [{sessao.mod_info['nome'].upper()}]")
-        self._log(f" -> {sessao.mod_info['desc']}")
-        self._log("==========================================")
-        for h in sessao.esquadrao:
-            if h.talento_desperto:
-                self._log(f" [TALENTO] {h.nome}: {h.nome_talento_exibicao()} ativo!")
-            if h.lacos_ativos_combate:
-                lacos_txt = ", ".join(f"{nome} [{rot}]" for nome, rot, _ in h.lacos_ativos_combate)
-                self._log(f" [SINERGIA] {h.nome}: ATK {h.atk_combate} / DEF {h.defesa_combate} (laços: {lacos_txt})")
-            if h.trauma:
-                self._log(f" [ALERTA] {h.nome} entra abalado: {h.resumo_trauma()}")
-        for ini in sessao.inimigos:
-            self._log(f" - {ini.nome} (HP: {ini.hp}/{ini.hp_max} | ATK: {ini.atk} | DEF: {ini.defesa})")
-        if selo:
-            self._log(
-                f" - [OBJETIVO] Proteja o {selo['nome']} (HP: {selo['hp']}/{selo['hp_max']} | DEF: {selo['defesa']}) "
-                f"por {turnos_objetivo} turnos!"
-            )
-
-    def executar_emboscada(self, esquadrao, inimigos, contexto_andar):
-        contexto_andar["emboscada_recente"] = True
-        self._log("\n  [!!! ALTAR DE EMBOSCADA !!!] Os monstros saltaram das sombras antes do esquadrão reagir!")
-        atacantes = random.sample(inimigos, k=min(2, len(inimigos)))
-        for ini in atacantes:
-            vivos_herois = [h for h in esquadrao if h.vivo]
-            if not vivos_herois:
-                break
-            self._pausa(0.4)
-            alvo_h = random.choice(vivos_herois)
-            dano_bruto = max(1, int((ini.atk * 0.58) - (alvo_h.defesa_combate * 0.35) + random.randint(-1, 2)))
-            if alvo_h.possui_talento("tatico") or alvo_h.possui_talento("sobrevivencia"):
-                dano_bruto = max(1, int(dano_bruto * 0.65))
-                aviso_t = " (instinto reduziu o impacto!)"
-            else:
-                aviso_t = ""
-            teto_emboscada = max(1, int(alvo_h.hp_max_total * 0.45))
-            dano_emb = min(dano_bruto, teto_emboscada)
-
-            if alvo_h.escudo > 0:
-                absorvido = min(alvo_h.escudo, dano_emb)
-                alvo_h.escudo -= absorvido
-                dano_hp = dano_emb - absorvido
-                alvo_h.hp = max(1, alvo_h.hp - dano_hp)
-                self._log(
-                    f"  < [SURPRESA] {ini.nome} emboscou {alvo_h.nome} ({dano_emb}: Escudo absorveu {absorvido}, "
-                    f"-{dano_hp} HP){aviso_t}!"
-                )
-            else:
-                alvo_h.hp = max(1, alvo_h.hp - dano_emb)
-                self._log(f"  < [SURPRESA] {ini.nome} emboscou {alvo_h.nome} causando {dano_emb} de dano{aviso_t}!")
-            self.checar_quase_morte_e_despertar(alvo_h, esquadrao)
-
-    def _exibir_estado_turno(self, turno, mod_info, esquadrao, inimigos, contexto_andar):
-        mod_chave = contexto_andar["modificador"]
-        selo = contexto_andar["selo"]
-        turnos_objetivo = contexto_andar["turnos_objetivo"]
-        tag_turno_def = f"/{turnos_objetivo}" if mod_chave == "defesa" else ""
-        print(f"\n--- TURNO {turno}{tag_turno_def} | [{mod_info['nome']}] ---")
-        if selo:
-            print(f"  [OBJETIVO] {selo['nome']}: {selo['hp']}/{selo['hp_max']} HP | DEF {selo['defesa']}")
-
-        for h in esquadrao:
-            if h.vivo:
-                escudo_txt = f" | Escudo: {h.escudo}" if h.escudo > 0 else ""
-                estados = []
-                if h.talento_desperto:
-                    estados.append(TALENTOS_OCULTOS[h.talento_oculto]["nome"])
-                if h.lacos_ativos_combate:
-                    estados.append(f"SINERGIA x{h.mult_laco_atk:.2f}")
-                if h.lider_presente:
-                    estados.append("AURA LÍDER")
-                if h.determinacao_inquebravel:
-                    estados.append("DETERMINAÇÃO")
-                if h.furia_vinganca:
-                    estados.append("FÚRIA VINGADORA")
-                if h.choque_luto:
-                    estados.append("CHOQUE")
-                if h.trauma:
-                    estados.append(f"TRAUMA Nv.{h.trauma['nivel']}")
-                estado_txt = f" [{' | '.join(estados)}]" if estados else ""
-
-                cds_txt = " | ".join(
-                    f"{nome}: {'PRONTA' if cd == 0 else f'CD {cd}'}"
-                    for nome, cd in h.cooldowns.items()
-                )
-                print(
-                    f"  [ALIADO] {h.nome} ({'★' * h.estrelas} {h.classe}/{h.personalidade}){estado_txt}: "
-                    f"{h.hp}/{h.hp_max_total} HP{escudo_txt} | ATK {h.atk_combate} | DEF {h.defesa_combate}"
-                )
-                print(f"           Skills -> {cds_txt}")
-        for ini in inimigos:
-            if ini.vivo:
-                debuff_txt = (
-                    f" [DEF -35% por {ini.def_reduzida_turnos}t]"
-                    if ini.def_reduzida_turnos > 0 else ""
-                )
-                print(f"  [INIMIGO] {ini.nome}: {ini.hp}/{ini.hp_max} HP | DEF {ini.defesa_efetiva}{debuff_txt}")
-
-    def executar_fase_inimigos(
-        self, esquadrao, inimigos, mod_def_ordem, mod_def_selo,
-        contexto_andar, itens_de_caidos, traumas_novos
-    ):
-        mod_chave = contexto_andar["modificador"]
-        selo = contexto_andar["selo"]
-        aliado_morreu = False
-        selo_destruido = False
-
-        for ini in inimigos:
-            vivos_herois = [h for h in esquadrao if h.vivo]
-            if not ini.vivo or not vivos_herois:
-                continue
-            self._pausa()
-
-            if mod_chave == "nevoa" and random.random() < 0.22:
-                self._log(f"  < {ini.nome} atacou às cegas na Névoa Densa e errou!")
-                continue
-
-            if mod_chave == "defesa" and selo and selo["hp"] > 0:
-                alguem_protegendo = any(h.protegendo_selo_turno for h in vivos_herois)
-                aggro_selo = 1 if alguem_protegendo else 5
-                opcoes = vivos_herois + ["SELO"]
-                pesos = [max(1, h.aggro_total + h.bonus_aggro_turno) for h in vivos_herois] + [aggro_selo]
-                alvo_escolhido = random.choices(opcoes, weights=pesos, k=1)[0]
-            elif mod_chave == "nevoa" and random.random() < 0.50:
-                alvo_escolhido = random.choice(vivos_herois)
-            else:
-                pesos = [max(1, h.aggro_total + h.bonus_aggro_turno) for h in vivos_herois]
-                alvo_escolhido = random.choices(vivos_herois, weights=pesos, k=1)[0]
-
-            atk_ini_ef = ini.atk * (1.25 if mod_chave == "sangue" else 1.0)
-
-            if alvo_escolhido == "SELO":
-                dano_selo = max(1, int((atk_ini_ef - selo["defesa"] * 0.45 + random.randint(-2, 2)) * mod_def_selo))
-                selo["hp"] = max(0, selo["hp"] - dano_selo)
-                self._log(
-                    f"  < [!] {ini.nome} golpeou o {selo['nome']} causando {dano_selo} de dano "
-                    f"({selo['hp']}/{selo['hp_max']} HP restante)!"
-                )
-                if selo["hp"] <= 0:
-                    selo_destruido = True
-                    break
-                continue
-
-            alvo_h = alvo_escolhido
-            def_efetiva = alvo_h.defesa_combate * mod_def_ordem * alvo_h.mult_def_turno
-            if mod_chave == "sangue":
-                def_efetiva *= 0.85
-            dano_ini = max(1, int(atk_ini_ef - (def_efetiva * 0.5) + random.randint(-2, 2)))
-
-            if alvo_h.escudo > 0:
-                absorvido = min(alvo_h.escudo, dano_ini)
-                alvo_h.escudo -= absorvido
-                dano_hp = dano_ini - absorvido
-                alvo_h.hp -= dano_hp
-                self._log(
-                    f"  < {ini.nome} golpeou {alvo_h.nome} ({dano_ini} bruto: "
-                    f"Escudo absorveu {absorvido}, -{dano_hp} HP | Escudo restante: {alvo_h.escudo})!"
-                )
-            else:
-                alvo_h.hp -= dano_ini
-                self._log(f"  < {ini.nome} golpeou {alvo_h.nome} causando {dano_ini} de dano!")
-
-            if alvo_h.hp <= 0:
-                aliado_morreu = True
-                self.processar_morte_heroi(
-                    alvo_h, esquadrao, itens_de_caidos, traumas_novos,
-                    causa=f"caiu diante de {ini.nome}"
-                )
-            else:
-                self.checar_quase_morte_e_despertar(alvo_h, esquadrao)
-
-        return aliado_morreu, selo_destruido
-
-    def executar_miasma_venenoso(
-        self, esquadrao, inimigos, itens_de_caidos, traumas_novos,
-        saque_materiais, saque_equipamentos
-    ):
-        aliado_morreu = False
-        self._log("\n  [MIASMA VENENOSO]")
-        for h in esquadrao:
-            if not h.vivo:
-                continue
-            dano_v = max(2, int(h.hp_max_total * 0.06))
-            notas = []
-            if h.veneno_mitigado_turno:
-                dano_v = max(1, int(dano_v * 0.50))
-                notas.append("mitigado")
-            if h.possui_talento("sobrevivencia"):
-                dano_v = max(1, int(dano_v * 0.50))
-                notas.append("Instinto")
-            elif h.possui_talento("aco"):
-                dano_v = max(1, int(dano_v * 0.70))
-                notas.append("Corpo de Aço")
-            nota_txt = f" ({', '.join(notas)})" if notas else ""
-            h.hp -= dano_v
-            self._log(f"    ~ {h.nome} sofreu {dano_v} de veneno (ignora Escudo){nota_txt} -> {max(0, h.hp)}/{h.hp_max_total} HP")
-            if h.hp <= 0:
-                aliado_morreu = True
-                self.processar_morte_heroi(
-                    h, esquadrao, itens_de_caidos, traumas_novos,
-                    causa="sucumbiu ao Miasma Venenoso"
-                )
-            else:
-                self.checar_quase_morte_e_despertar(h, esquadrao)
-
-        for ini in inimigos:
-            if not ini.vivo:
-                continue
-            pct_ini = 0.035 if ini.chefe else 0.05
-            dano_vi = max(2, int(ini.hp_max * pct_ini))
-            ini.hp -= dano_vi
-            self._log(f"    ~ {ini.nome} sofreu {dano_vi} de veneno -> {max(0, ini.hp)}/{ini.hp_max} HP")
-            if ini.hp <= 0:
-                ini.hp = 0
-                self._log(f"      * {ini.nome} caiu intoxicado pelo Miasma!")
-                self.coletar_drops_inimigo(ini, saque_materiais, saque_equipamentos)
-
-        return aliado_morreu
-
-    def _finalizar_resultado_missao(self, sessao):
-        sobreviventes = [h for h in sessao.esquadrao if h.vivo]
-        selo = sessao.contexto_andar["selo"]
-
-        if sessao.selo_destruido:
-            sessao.resultado = "selo_destruido"
-            self._log(f"[OBJETIVO DESTRUÍDO] O {selo['nome']} foi pulverizado!")
-            self._log("Os sobreviventes recuaram às pressas sem recompensas nem avanço de andar.")
-            if sessao.itens_de_caidos:
-                self._log(f"  [!] Na retirada forçada, {len(sessao.itens_de_caidos)} equipamento(s) de aliados caídos foram perdidos.")
-            for h in sobreviventes:
-                h.finalizar_combate()
-        elif sobreviventes:
-            ouro_base = 90 + (sessao.andar * 35) + (100 if sessao.eh_chefe else 0)
-            gemas_base = 40 + (20 if sessao.eh_chefe else 0)
-
-            ouro_ganho = int(round(ouro_base * sessao.mod_info["mult_ouro"]))
-            gemas_ganhas = gemas_base + sessao.mod_info["bonus_gemas"]
-            self.jogo.ouro += ouro_ganho
-            self.jogo.gemas += gemas_ganhas
-
-            if sessao.defesa_vencida:
-                sessao.resultado = "vitoria_defesa"
-                self._log(f"[VITÓRIA NA DEFESA] Andar {sessao.andar} [{sessao.mod_info['nome']}] protegido com sucesso!")
-            elif sessao.mod_chave == "defesa":
-                sessao.resultado = "vitoria_defesa_total"
-                self._log("[VITÓRIA TOTAL NA DEFESA] Todos os invasores foram repelidos antes do fim do ritual!")
-            else:
-                sessao.resultado = "vitoria"
-                self._log(f"[VITÓRIA] Andar {sessao.andar} [{sessao.mod_info['nome']}] conquistado!")
-            self._log(f"Recompensas: +{ouro_ganho} Ouro | +{gemas_ganhas} Gemas")
-
-            self.aplicar_bonus_materiais_modificador(sessao.mod_chave, sessao.saque_materiais)
-
-            for h in sobreviventes:
-                h.expedicoes_sobrevividas += 1
-
-            if len(sobreviventes) >= 2:
-                ganho_laco = 22 if sessao.eh_chefe_duplo else (20 if sessao.eh_chefe else 14)
-                self._log(f"\nLaços fortalecidos pela sobrevivência (base +{ganho_laco} pts):")
-                for i in range(len(sobreviventes)):
-                    for j in range(i + 1, len(sobreviventes)):
-                        h1, h2 = sobreviventes[i], sobreviventes[j]
-                        pts, _, _, rot = registrar_ganho_laco(h1, h2, ganho_laco, prefixo="  ", log_fn=self._log)
-                        self._log(f"  - {h1.nome} & {h2.nome}: {pts}/{LIMITE_PONTOS_LACO} pts [{rot}]")
-
-            for h in sobreviventes:
-                superou = False
-                if h.trauma and h.id not in sessao.traumas_novos:
-                    superou = reduzir_trauma(h, "superou uma expedição viva", log_fn=self._log)
-                self.verificar_despertar_pos_vitoria(h, superou)
-
-            if sessao.saque_materiais:
-                for m, q in sessao.saque_materiais.items():
-                    self.jogo.materiais[m] = self.jogo.materiais.get(m, 0) + q
-                txt_saque = ", ".join(f"+{q} {m}" for m, q in sessao.saque_materiais.items())
-                self._log(f"Materiais saqueados: {txt_saque}")
-
-            if sessao.saque_equipamentos:
-                self.jogo.armazem.extend(sessao.saque_equipamentos)
-                self._log(f"Equipamentos enviados ao Armazém ({len(sessao.saque_equipamentos)}):")
-                for eq in sessao.saque_equipamentos:
-                    self._log(f"  + {eq}")
-
-            if sessao.itens_de_caidos:
-                self.jogo.armazem.extend(sessao.itens_de_caidos)
-                self._log(f"Os sobreviventes recuperaram {len(sessao.itens_de_caidos)} equipamento(s) dos aliados caídos para o Armazém.")
-
-            self.jogo.andar += 1
-            self.jogo.sortear_modificador()
-
-            for h in sobreviventes:
-                h.finalizar_combate()
-        else:
-            sessao.resultado = "derrota"
-            self._log("[DERROTA TOTAL] Todo o esquadrão foi aniquilado na Torre.")
-            self._log("Todos os drops da expedição e equipamentos dos heróis caídos foram perdidos para sempre.")
-
-        sessao.finalizado = True
-        self.jogo.salvar_jogo()
-        self.jogo.verificar_evento_lobby()
+            print("Nenhum herói disponível!")
+            return None
+        sessao = self.iniciar_sessao(esquadrao, diretriz=diretriz)
+        while not sessao.encerrada:
+            self.executar_turno(sessao)
+        mvp = sessao.mvp.obter_mvp()
+        if mvp:
+            print(f"\n🏅 MVP do Andar: {mvp['nome']} ({mvp['classe']}) — Score {mvp['score']} "
+                  f"(Dano {mvp['dano']} | Mitigado {mvp['mitigado']} | Cura {mvp['cura']} | Abates {mvp['abates']})")
+        return sessao
